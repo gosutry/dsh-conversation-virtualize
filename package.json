@@ -1,0 +1,32 @@
+{
+  "name": "dsh-conversation-virtualize",
+  "version": "0.1.0",
+  "description": "长会话消息流虚拟化渲染：给每条消息套 content-visibility:auto，屏幕外的消息不参与布局与绘制，把主线程让给可见内容。不改 DSH 本体源码。",
+  "type": "module",
+  "main": "index.js",
+  "exports": {
+    ".": "./index.js",
+    "./client": "./client.js",
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "index.js",
+    "client.js",
+    "cordis.patch.yml",
+    "README.md"
+  ],
+    "keywords": ["dsh", "dsh-plugin", "deepseek-harness", "deepseek", "cordis", "performance", "optimization", "rendering", "virtualization", "web-ui"],
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/gosutry/dsh-conversation-virtualize.git"
+  },
+  "bugs": {
+    "url": "https://github.com/gosutry/dsh-conversation-virtualize/issues"
+  },
+  "homepage": "https://github.com/gosutry/dsh-conversation-virtualize#readme",
+  "dsh": {
+    "bundle": { "patch": "./cordis.patch.yml" },
+    "client": { "platform": "web" }
+  }
+}
