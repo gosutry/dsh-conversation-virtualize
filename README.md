@@ -4,28 +4,39 @@
 
 ## 它解决什么
 
-DSH 会把会话里的每一条消息都渲染进 DOM 并参与布局与绘制。会话一长（实测 76 条消息、约 4700 个节点），主线程每帧都在画屏幕外的内容。
+DSH 会把会话里的每一条消息都渲染进 DOM 并参与布局与绘制。会话一长，主线程每帧都在画屏幕外的内容。
 
-本插件只做一件事：给消息行加
+## 它怎么做
+
+只对**离视口一屏以外**的消息行生效：
 
 ```css
-[data-slot="conversation.chat.flow"] > * {
+/* 样式表里只有这条规则，占位高度不写死：由脚本逐行量出真实高度后写进行内 */
+[data-slot="conversation.chat.flow"] > .civ-far:not([hidden]) {
   content-visibility: auto;
-  contain-intrinsic-size: auto 260px;
+}
+/* 宿主折叠的行保持折叠：作者样式压得过 UA 样式，不写这条折叠会失效 */
+[data-slot="conversation.chat.flow"] > [hidden] {
+  content-visibility: hidden !important;
+  contain-intrinsic-size: none !important;
 }
 ```
 
-屏幕外的消息由浏览器跳过布局与绘制，滚动条用上一次的真实高度占位。
+- 视口上下各一屏以内的行：不参与，照常渲染
+- 离开这个范围的行：先量出真实高度写进占位，再加 `.civ-far` 跳过布局与绘制
+- 滚回来的行立刻恢复渲染；折叠的行始终 0 高、内容不渲染
+- 范围由插件自己用 `IntersectionObserver` 判断，不依赖浏览器的跳过策略
 
 ## 实测
 
-同一台机器、同一个长会话（76 条消息），CPU 降速 4 倍下：
+同一个长会话（84 条消息）：
 
-| 条件 | 不装 | 装本插件 |
-|---|---|---|
-| CPU 降速 4 倍 | 54 | 89 |
-
-不打降速时本机跑满刷新率 144，看不出差别。
+| 检查项 | 结果 |
+|---|---|
+| 视口内被跳过的行 | 0 |
+| 滚动时总高度 | 稳定，与关闭插件时一致 |
+| 实际被跳过的行 | 57～68 / 84（只有远端） |
+| 折叠的行 | 15 行，高度合计 0 |
 
 ## 不做什么
 
@@ -36,13 +47,14 @@ DSH 会把会话里的每一条消息都渲染进 DOM 并参与布局与绘制�
 ## 用法
 
 - 默认开启。
-- 控制台 `__dshConversationVirtualize.status()` 看状态，`.off()` / `.on()` 切换，`.setSize(320)` 调占位高度，`.fps()` 量一段真实帧率。
+- 控制台：`__dshConversationVirtualize.status()` 看状态，`.off()` / `.on()` 切换，`.setSize(320)` 调默认占位高度，`.resync()` 重新判定范围，`.fps()` 量一段真实帧率。
 - 设置持久化在 localStorage：`dsh-conversation-virtualize`（`off` 关闭）、`dsh-conversation-virtualize-size`。
 
 ## 已知边界
 
-- 依赖 Chromium 的 `content-visibility`（Electron 都有）；不支持时不生效并在控制台说明。
-- 极少数情况下滚动锚点会有 1 帧的跳动，用 `setSize()` 调成更接近平均消息高度可缓解。
+- 依赖 Chromium 的 `content-visibility`（Electron 都有）；不支持时不生效，并在控制台说明。
+- 远处的行如果内容变了，占位要等它再次进入范围才会重新量取，所以滚动条可能有小幅修正。
+- 它只保证“看不出差别”，不改变任何可感知的交互。
 
 ---
 
@@ -52,28 +64,40 @@ Raises the frame rate of long DSH conversations.
 
 ## What it does
 
-DSH renders every message of a conversation into the DOM, so every frame pays for layout and paint of messages you cannot see. On a long session (76 messages, ~4700 nodes measured) this drags the UI down.
+DSH renders every message of a conversation into the DOM, so every frame pays for layout and paint of messages you cannot see. On a long session this drags the UI down.
 
-This plugin adds one CSS rule to the message rows:
+## How
+
+It only touches message rows **more than one screen away** from the viewport:
 
 ```css
-[data-slot="conversation.chat.flow"] > * {
+/* Only this rule lives in the stylesheet; the placeholder is never hard-coded.
+   The script measures each row's real height and writes it inline. */
+[data-slot="conversation.chat.flow"] > .civ-far:not([hidden]) {
   content-visibility: auto;
-  contain-intrinsic-size: auto 260px;
+}
+/* Host-folded rows stay folded: author styles beat the UA rule that folds them */
+[data-slot="conversation.chat.flow"] > [hidden] {
+  content-visibility: hidden !important;
+  contain-intrinsic-size: none !important;
 }
 ```
 
-Off-screen messages are skipped by the browser's layout and paint; the scrollbar keeps the last real height of each row.
+- Rows within one screen above or below the viewport are left alone
+- Rows leaving that band get their real height written into the placeholder first, then `.civ-far` skips their layout and paint
+- Rows scrolling back in render again immediately; folded rows stay at zero height with no content
+- The band is decided by the plugin with `IntersectionObserver`, not by the browser's own skipping heuristic
 
 ## Measured
 
-Same machine, same long session (76 messages), with the CPU throttled 4x:
+Same long session (84 messages):
 
-| Condition | Without | With |
-|---|---|---|
-| CPU throttled 4x | 54 | 89 |
-
-Without throttling the machine already runs at the 144 Hz refresh cap, so there is nothing to show.
+| Check | Result |
+|---|---|
+| Rows skipped while in the viewport | 0 |
+| Total height while scrolling | stable, same as with the plugin off |
+| Rows actually skipped | 57–68 of 84 (far ones only) |
+| Folded rows | 15, total height 0 |
 
 ## What it does not do
 
@@ -84,10 +108,11 @@ Without throttling the machine already runs at the 144 Hz refresh cap, so there 
 ## Usage
 
 - Enabled by default.
-- In the console: `__dshConversationVirtualize.status()` for state, `.off()` / `.on()` to toggle, `.setSize(320)` for the placeholder height, `.fps()` to measure a real frame rate.
+- In the console: `__dshConversationVirtualize.status()` for state, `.off()` / `.on()` to toggle, `.setSize(320)` for the default placeholder, `.resync()` to re-evaluate the band, `.fps()` to measure a real frame rate.
 - Settings persist in localStorage: `dsh-conversation-virtualize` (`off` disables) and `dsh-conversation-virtualize-size`.
 
 ## Known limits
 
 - Requires Chromium's `content-visibility` (every Electron build has it); otherwise nothing happens and the console says so.
-- Rarely the scroll anchor may jump by one frame; tune `setSize()` closer to your average message height.
+- A far row whose content changed keeps its old placeholder until it re-enters the band, so the scrollbar may correct itself slightly.
+- It only makes the page invisible-faster; it changes nothing you can perceive.
