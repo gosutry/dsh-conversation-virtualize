@@ -1,6 +1,6 @@
 {
   "name": "dsh-conversation-virtualize",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "description": "长会话消息流虚拟化：只让离视口一屏以外的消息行跳过布局与绘制，视口附近照常渲染，折叠的行保持折叠。不改 DSH 本体源码。",
   "type": "module",
   "main": "index.js",

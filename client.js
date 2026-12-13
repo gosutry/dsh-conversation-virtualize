@@ -1,10 +1,23 @@
-// dsh-conversation-virtualize 客户端半：只跳过远离视口的消息行。
-// 0.1.0~0.1.1 是给会话页每一行都套 content-visibility:auto，谁该跳过交给浏览器判断；
-// 这里由插件自己划界：IntersectionObserver 盯住每一行，视口上下各一屏内的行永远真实渲染，
-// 只有离开这个范围的行才加 .civ-far 去跳过。折叠行（[hidden]）始终 0 高。
+// dsh-conversation-virtualize 客户端半 0.1.2
+//
+// 0.1.1 的问题（发送消息后回到底部，整页狂闪）：折叠远景行时把 border-box 高度
+// （getBoundingClientRect().height，含 padding/border）当成占位写了进去，而
+// contain-intrinsic-size 替换的是**内容盒**，浏览器写完还要再加回 padding 与 border。
+// 于是每折叠一行，总高度就多出该行的 padding+border（实测消息行 +17px/行），
+// 长会话能凭空多出上千 px。宿主“贴底/回到底部”的逻辑一旦重新贴底，行就会被
+// 重新判界 → 折叠/放行来回翻 → 每帧重绘，就是用户看到的狂闪。
+//
+// 0.1.2 的修法：
+//   1. 占位一律写内容盒高度（减掉 padding 与 border），折叠在几何上必须是无损的；
+//      runCollapse 之后再量一次 scrollHeight 对账，变了就整批撤回，绝不把滚动位置顶来顶去。
+//   2. 迟滞双带：一屏内立刻放行，**两屏外**才允许折叠，中间一屏是死区，边界行不会来回翻。
+//   3. 折叠合批到下一帧，落笔前再按几何核一遍“还在不在两屏外”。宿主刚追加、
+//      还没滚过去的新行会被这一核剔掉，所以不需要任何计时器/延时。
+//   4. 只在折叠那一刻现量高度，不缓存旧高度；折叠行被放行时清掉占位。
 window.__ModuleLoader__.load({
   id: 'dsh-conversation-virtualize',
   factory: function conversationVirtualizeFactory() {
+    const VERSION = '0.1.2';
     const FLOW = '[data-slot="conversation.chat.flow"]';
     const STYLE_ID = 'dsh-conversation-virtualize-style';
     const ON_KEY = 'dsh-conversation-virtualize';
@@ -13,22 +26,24 @@ window.__ModuleLoader__.load({
     const DEFAULT_SIZE = 260;
     const MIN_SIZE = 80;
     const MAX_SIZE = 900;
-    /** 视口上下各留几屏给真实渲染。范围内的行一律不跳过。 */
+    /** 视口上下各一屏内：一定放行。 */
     const NEAR_RATIO = 1;
-
+    /** 视口上下各两屏外：才允许折叠。中间一屏是迟滞死区，杜绝边界来回翻。 */
+    const FAR_RATIO = 2;
     let styleEl = null;
     let docObserver = null;
     let flowObserver = null;
-    let io = null;
+    let ioNear = null;
+    let ioFar = null;
+    let ioRoot = null;
     let armed = false;
     let watchedFlow = null;
-    let resizeTimer = null;
+    let collapseQueued = false;
+    let resizeQueued = false;
 
-    // 合批：一轮观察结果先在读阶段量完，再在写阶段统一改 DOM，避免读写交替触发整页重排。
-    let pendingRelease = new Set();
-    let pendingSkip = new Set();
-    let flushQueued = false;
-    const heights = new WeakMap();
+    const pendingCollapse = new Set();
+    /** 折叠后总高度对不上账的行：记次数，两次对不上就彻底放过它。 */
+    const failed = new WeakMap();
 
     function supported() {
       return typeof CSS !== 'undefined'
@@ -50,11 +65,11 @@ window.__ModuleLoader__.load({
       if (!on) return '';
       return FLOW + ' > .' + FAR + ':not([hidden]){'
         + 'content-visibility:auto;'
-        + 'contain-intrinsic-size:auto ' + px + 'px;'
+        // 只写高度这一轴：宽度交给正常的块级布局，不去碰行的横向尺寸。
+        + 'contain-intrinsic-height:auto ' + px + 'px;'
         + '}'
         // 折叠保护：宿主折叠是 [hidden="until-found"]（UA 给 content-visibility:hidden、高度 0）。
-        // 作者样式压得过 UA 样式，这条 !important 顶住任何残留的行内占位。
-        + FLOW + ' > [hidden]{content-visibility:hidden !important;contain-intrinsic-size:none !important}';
+        + FLOW + ' > [hidden]{content-visibility:hidden !important;contain-intrinsic-height:none !important}';
     }
 
     function apply() {
@@ -93,97 +108,176 @@ window.__ModuleLoader__.load({
       return el;
     }
 
+    /**
+     * 折叠前再按几何核一遍：这一行是不是还在两屏外的死区。
+     * 不用计时器，也不信上一次观察结果——宿主刚追加消息时行还停在下面，
+     * 等它滚过去就未必该折了。
+     */
+    function stillFar(row, box) {
+      const band = (box ? box.clientHeight : (window.innerHeight || 800)) * FAR_RATIO;
+      const r = row.getBoundingClientRect();
+      if (box) {
+        const b = box.getBoundingClientRect();
+        return r.bottom < b.top - band || r.top > b.bottom + band;
+      }
+      return r.bottom < -band || r.top > (window.innerHeight || 800) + band;
+    }
+
+    /** 内容盒高度：contain-intrinsic-* 替换的是内容盒，padding/border 由浏览器另外加回。 */
+    function contentHeight(row) {
+      const rect = row.getBoundingClientRect().height;
+      const cs = getComputedStyle(row);
+      const pt = parseFloat(cs.paddingTop) || 0;
+      const pb = parseFloat(cs.paddingBottom) || 0;
+      const bt = parseFloat(cs.borderTopWidth) || 0;
+      const bb = parseFloat(cs.borderBottomWidth) || 0;
+      return Math.max(0, Math.round(rect - pt - pb - bt - bb));
+    }
+
     /** 放行：这一行必须真实渲染。只写样式，不读布局。 */
     function releaseNow(row) {
       if (row.classList.contains(FAR)) row.classList.remove(FAR);
+      if (row.style.containIntrinsicHeight !== '') row.style.containIntrinsicHeight = '';
+      // 兼容 0.1.1 留下过的那种简写占位
       if (row.style.containIntrinsicSize !== '') row.style.containIntrinsicSize = '';
     }
 
+    function releaseAll() {
+      for (const row of rows()) if (row instanceof HTMLElement) releaseNow(row);
+      pendingCollapse.clear();
+    }
+
     /**
-     * 一轮观察结果合批处理：先集中量高度（一次布局读），再集中改样式（一次布局写）。
-     * 这样即使一次进入几十行，也只付出一次布局代价。
+     * 折叠一批远景行：先集中读（量高度），再集中写，写完对账总高度。
+     * 总高度只要变了就整批撤回——宁可少省一点，也绝不把滚动位置顶来顶去。
      */
-    function flush() {
-      flushQueued = false;
-      const release = [...pendingRelease];
-      const skip = [...pendingSkip];
-      pendingRelease = new Set();
-      pendingSkip = new Set();
+    function runCollapse() {
+      if (!isOn()) return;
+      const ob = ioFar;
+      if (!ob) return;
 
-      for (const row of release) releaseNow(row);
-
-      // 读阶段：真实高度只在“即将离开视口”这一刻量一次，量完缓存。
-      const measure = [];
-      for (const row of skip) {
-        if (!(row instanceof HTMLElement)) continue;
+      const list = [];
+      for (const row of pendingCollapse) {
+        if (!(row instanceof HTMLElement) || !row.isConnected) continue;
         if (row.hasAttribute('hidden') || row.classList.contains(FAR)) continue;
-        const cached = heights.get(row);
-        if (cached === void 0) measure.push(row); else row.__cvH = cached;
+        if ((failed.get(row) || 0) >= 2) continue;
+        list.push(row);
       }
-      if (measure.length > 0) {
-        const box = scroller();
-        void (box && box.clientHeight); // 先冲掉待处理的布局变更
-        for (const row of measure) {
-          const h = Math.round(row.getBoundingClientRect().height);
-          heights.set(row, h);
-          row.__cvH = h;
+      pendingCollapse.clear();
+      if (list.length === 0) return;
+
+      const box = scroller();
+      const before = box ? box.scrollHeight : 0;
+
+      // 读阶段：一次布局读，量完不写。顺手把已经不在死区的行剔掉。
+      const keep = [];
+      const hs = [];
+      for (const row of list) {
+        if (!stillFar(row, box)) continue;
+        keep.push(row);
+        hs.push(contentHeight(row));
+      }
+      if (keep.length === 0) return;
+
+      // 写阶段。
+      for (let i = 0; i < keep.length; i++) {
+        const row = keep[i];
+        row.style.containIntrinsicHeight = 'auto ' + hs[i] + 'px';
+        row.classList.add(FAR);
+      }
+
+      // 对账：折叠必须是无损的。
+      if (box) {
+        const after = box.scrollHeight;
+        if (Math.abs(after - before) > 1) {
+          for (const row of keep) {
+            releaseNow(row);
+            failed.set(row, (failed.get(row) || 0) + 1);
+          }
         }
       }
-
-      // 写阶段：一次性写占位与 class。
-      for (const row of skip) {
-        if (!(row instanceof HTMLElement)) continue;
-        if (row.hasAttribute('hidden') || row.classList.contains(FAR)) continue;
-        const h = row.__cvH;
-        if (typeof h === 'number') row.style.containIntrinsicSize = 'auto ' + h + 'px';
-        row.classList.add(FAR);
-        delete row.__cvH;
-      }
     }
 
-    function scheduleFlush() {
-      if (flushQueued) return;
-      flushQueued = true;
-      requestAnimationFrame(flush);
+    /** 不用计时器：折叠合批到下一帧，边界行越过迟滞带才进来，进来就处理。 */
+    function scheduleCollapse() {
+      if (collapseQueued) return;
+      collapseQueued = true;
+      requestAnimationFrame(function () {
+        collapseQueued = false;
+        runCollapse();
+      });
     }
 
-    function onIntersect(entries) {
+    /** 一屏内：立即放行。放行是无损的（占位本来就等于真实高度），不怕在滚动中做。 */
+    function onNear(entries) {
       const on = isOn();
       for (const entry of entries) {
         const row = entry.target;
         if (!(row instanceof HTMLElement)) continue;
-        if (!on) { releaseNow(row); continue; }
-        if (entry.isIntersecting) pendingRelease.add(row);
-        else pendingSkip.add(row);
+        if (!on || entry.isIntersecting || row.hasAttribute('hidden')) {
+          pendingCollapse.delete(row);
+          releaseNow(row);
+        }
       }
-      scheduleFlush();
     }
 
-    function ensureIo() {
+    /** 两屏外：只是候选，真正折叠要等滚动停下来。 */
+    function onFar(entries) {
+      if (!isOn()) return;
+      let queued = false;
+      for (const entry of entries) {
+        const row = entry.target;
+        if (!(row instanceof HTMLElement)) continue;
+        if (entry.isIntersecting) {
+          pendingCollapse.delete(row);
+          continue;
+        }
+        if (row.hasAttribute('hidden') || row.classList.contains(FAR)) continue;
+        if ((failed.get(row) || 0) >= 2) continue;
+        pendingCollapse.add(row);
+        queued = true;
+      }
+      if (queued) scheduleCollapse();
+    }
+
+    function ensureIos() {
       const f = flow();
-      if (!f || typeof IntersectionObserver !== 'function') return null;
+      if (!f || typeof IntersectionObserver !== 'function') return;
       const sc = scroller();
-      const margin = Math.round(((sc && sc.clientHeight) || 800) * NEAR_RATIO);
-      if (io) {
-        // 视口尺寸变化时只更新 rootMargin，不重建观察列表。
-        try { io.rootMargin = margin + 'px 0px'; } catch { /* 旧内核不支持改 margin，重建 */ }
+      const root = sc && sc !== document.body && sc !== document.documentElement ? sc : null;
+      const h = (sc && sc.clientHeight) || 800;
+      const nearMargin = Math.round(h * NEAR_RATIO) + 'px 0px';
+      const farMargin = Math.round(h * FAR_RATIO) + 'px 0px';
+
+      if (ioRoot !== root) {
+        if (ioNear) ioNear.disconnect();
+        if (ioFar) ioFar.disconnect();
+        ioNear = new IntersectionObserver(onNear, { root: root, rootMargin: nearMargin });
+        ioFar = new IntersectionObserver(onFar, { root: root, rootMargin: farMargin });
+        ioRoot = root;
+      } else {
+        try { ioNear.rootMargin = nearMargin; ioFar.rootMargin = farMargin; } catch { /* 旧内核忽略 */ }
       }
-      if (!io) {
-        io = new IntersectionObserver(onIntersect, {
-          root: sc && sc !== document.body ? sc : null,
-          rootMargin: margin + 'px 0px',
-        });
-      }
-      return io;
     }
 
-    /** 只观察缺的、取消观察没了的；绝不整表重建。 */
+    function observe(row) {
+      if (!(row instanceof HTMLElement)) return;
+      if (ioNear) ioNear.observe(row);
+      if (ioFar) ioFar.observe(row);
+    }
+
+    function unobserve(row) {
+      if (!(row instanceof HTMLElement)) return;
+      if (ioNear) ioNear.unobserve(row);
+      if (ioFar) ioFar.unobserve(row);
+      pendingCollapse.delete(row);
+    }
+
     function syncObserved() {
-      const ob = ensureIo();
-      if (!ob) return;
+      ensureIos();
       const f = flow();
       if (!f) return;
-      for (const row of f.children) if (row instanceof HTMLElement) ob.observe(row);
+      for (const row of f.children) observe(row);
     }
 
     /** 文档级观察者：补样式、等消息流出现、流被整体换掉时重挂。合批到下一帧。 */
@@ -199,26 +293,28 @@ window.__ModuleLoader__.load({
           const f = flow();
           if (!f) return;
           if (f !== watchedFlow) { watchedFlow = f; watchFlow(); syncObserved(); }
-          else if (!io) syncObserved();
         });
       });
       docObserver.observe(document.documentElement, { childList: true, subtree: true });
     }
 
-    /** 只盯消息流自己的增减与折叠状态；新行单独 observe，不惊动其它行。 */
+    /** 只盯消息流自己的增减与折叠状态；不再在这里做任何布局查询（0.1.1 会每帧强制重排）。 */
     function watchFlow() {
       const f = flow();
       if (!f || typeof MutationObserver !== 'function') return;
       if (flowObserver) flowObserver.disconnect();
       flowObserver = new MutationObserver(function (records) {
-        const ob = ensureIo();
         for (const rec of records) {
           if (rec.type === 'childList') {
-            for (const node of rec.addedNodes) if (node instanceof HTMLElement && ob) ob.observe(node);
-            for (const node of rec.removedNodes) if (node instanceof HTMLElement && ob) ob.unobserve(node);
+            for (const node of rec.addedNodes) observe(node);
+            for (const node of rec.removedNodes) unobserve(node);
           } else if (rec.type === 'attributes' && rec.attributeName === 'hidden') {
             const row = rec.target;
-            if (row instanceof HTMLElement) { pendingSkip.delete(row); pendingRelease.add(row); scheduleFlush(); }
+            if (row instanceof HTMLElement) {
+              // 折叠/展开是宿主说了算：立即放行，让它按宿主给的尺寸走。
+              pendingCollapse.delete(row);
+              releaseNow(row);
+            }
           }
         }
       });
@@ -243,8 +339,11 @@ window.__ModuleLoader__.load({
       try { window.localStorage.setItem(ON_KEY, on ? 'on' : 'off'); } catch { /* ignore */ }
       apply();
       if (!on) {
-        for (const row of rows()) if (row instanceof HTMLElement) releaseNow(row);
-        if (io) { io.disconnect(); io = null; }
+        collapseQueued = false;
+        if (ioNear) { ioNear.disconnect(); ioNear = null; }
+        if (ioFar) { ioFar.disconnect(); ioFar = null; }
+        ioRoot = null;
+        releaseAll();
       } else {
         syncObserved();
       }
@@ -258,11 +357,11 @@ window.__ModuleLoader__.load({
       return v;
     }
 
-    /** 全量对账：重新判定一遍范围（窗口尺寸变了、滚动尺度变了）。 */
+    /** 全量对账：窗口尺寸变了、滚动尺度变了。 */
     function resync() {
-      pendingRelease.clear();
-      pendingSkip.clear();
+      pendingCollapse.clear();
       syncObserved();
+      scheduleCollapse();
       return rows().length;
     }
 
@@ -271,15 +370,16 @@ window.__ModuleLoader__.load({
       watchDocument();
       if (flow()) { watchedFlow = flow(); watchFlow(); }
       syncObserved();
+      window.addEventListener('resize', function () {
+        if (resizeQueued) return;
+        resizeQueued = true;
+        requestAnimationFrame(function () { resizeQueued = false; resync(); });
+      }, { passive: true });
       armed = true;
       const n = rows().length;
       if (n > 0) {
-        console.info('[dsh-conversation-virtualize] 已启用：消息行 ' + n + ' 条，仅跳过视口外 ' + NEAR_RATIO + ' 屏以外的行');
+        console.info('[dsh-conversation-virtualize] 已启用：消息行 ' + n + ' 条，仅折叠 ' + FAR_RATIO + ' 屏以外且滚动停下的行');
       }
-      window.addEventListener('resize', function () {
-        if (resizeTimer !== null) clearTimeout(resizeTimer);
-        resizeTimer = setTimeout(function () { resizeTimer = null; resync(); }, 200);
-      }, { passive: true });
     }
 
     window.__dshConversationVirtualize = {
@@ -290,6 +390,7 @@ window.__ModuleLoader__.load({
       status: function () {
         const list = rows();
         return {
+          version: VERSION,
           supported: supported(),
           on: isOn(),
           size: size(),
@@ -297,6 +398,7 @@ window.__ModuleLoader__.load({
           rows: list.length,
           skipped: list.filter((r) => r.classList.contains(FAR)).length,
           folded: list.filter((r) => r.hasAttribute('hidden')).length,
+          pending: pendingCollapse.size,
           style: !!document.getElementById(STYLE_ID),
         };
       },
