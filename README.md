@@ -30,14 +30,17 @@ DSH 会把会话里的每一条消息都渲染进 DOM 并参与布局与绘制�
 
 ## 实测
 
-同一个长会话（84 条消息）：
+同一台机器，95 条消息的长会话（Chromium 可见窗口，插件 0.1.3）：
 
 | 检查项 | 结果 |
 |---|---|
-| 视口内被跳过的行 | 0 |
-| 滚动时总高度 | 稳定，与关闭插件时一致 |
-| 实际被跳过的行 | 57～68 / 84（只有远端） |
-| 折叠的行 | 15 行，高度合计 0 |
+| 折叠的行 | 45 / 95（都是两屏外的行） |
+| 折叠后对账撤回 | 0 |
+| 4 倍 CPU 降速 · 开 / 关 | 141 / 138 帧 |
+| 10 倍 CPU 降速 · 开 / 关 | 30 / 31 帧 |
+
+原生速度下开和关都跑满 144（刷新率上限），看不出差别；降速下这条会话的帧数也没有可归因的变化——
+它证明的是“折叠确实发生了”，不是“帧数变高了”。
 
 ## 不做什么
 
@@ -92,14 +95,17 @@ It only touches message rows **more than two screens away** from the viewport (i
 
 ## Measured
 
-Same long session (84 messages):
+Same machine, a 95-message session (visible Chromium window, plugin 0.1.3):
 
 | Check | Result |
 |---|---|
-| Rows skipped while in the viewport | 0 |
-| Total height while scrolling | stable, same as with the plugin off |
-| Rows actually skipped | 57–68 of 84 (far ones only) |
-| Folded rows | 15, total height 0 |
+| Rows folded | 45 / 95 (only rows more than two screens away) |
+| Rollbacks after the scroll-height check | 0 |
+| CPU throttled 4x · on / off | 141 / 138 fps |
+| CPU throttled 10x · on / off | 30 / 31 fps |
+
+At full speed both on and off hit 144 (the refresh cap). Under throttling this session shows no attributable
+frame-rate change — what it proves is that folding really happens, not that the frame rate goes up.
 
 ## What it does not do
 

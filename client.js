@@ -17,7 +17,7 @@
 window.__ModuleLoader__.load({
   id: 'dsh-conversation-virtualize',
   factory: function conversationVirtualizeFactory() {
-    const VERSION = '0.1.2';
+    const VERSION = '0.1.3';
     const FLOW = '[data-slot="conversation.chat.flow"]';
     const STYLE_ID = 'dsh-conversation-virtualize-style';
     const ON_KEY = 'dsh-conversation-virtualize';
@@ -44,6 +44,10 @@ window.__ModuleLoader__.load({
     const pendingCollapse = new Set();
     /** 折叠后总高度对不上账的行：记次数，两次对不上就彻底放过它。 */
     const failed = new WeakMap();
+
+    // 0.1.3 诊断：折叠链路每一步都计数，status() 里一眼看出断在哪一环。
+    const diag = { nearCb: 0, farCb: 0, farIn: 0, farOut: 0, queued: 0, runCalls: 0, kept: 0, reverted: 0, failedRows: 0 };
+    const observed = new Set();
 
     function supported() {
       return typeof CSS !== 'undefined'
@@ -101,11 +105,26 @@ window.__ModuleLoader__.load({
       return f ? [...f.children] : [];
     }
 
+    /**
+     * 真正的滚动容器。
+     * 0.1.2 只按「scrollHeight > clientHeight」往上找，命中的是外层列
+     * （DIV.V4vHZW_column，overflow 可见），于是 IntersectionObserver 以它作根，
+     * 所有行都算「与它相交」，一个远景行都选不出来。0.1.3 起同时要求
+     * overflow-y 真的可滚，并优先认宿主自带的 [data-conversation-scroll]。
+     */
     function scroller() {
+      const explicit = document.querySelector('[data-conversation-scroll]');
+      if (explicit && explicit.scrollHeight > explicit.clientHeight + 1) return explicit;
       const f = flow();
       let el = f && f.parentElement;
-      while (el && el !== document.body && el.scrollHeight <= el.clientHeight) el = el.parentElement;
-      return el;
+      while (el && el !== document.body && el !== document.documentElement) {
+        let cs = null;
+        try { cs = getComputedStyle(el); } catch { /* ignore */ }
+        const oy = cs ? String(cs.overflowY || '') : '';
+        if (/(auto|scroll|overlay)/.test(oy) && el.scrollHeight > el.clientHeight + 1) return el;
+        el = el.parentElement;
+      }
+      return document.scrollingElement || document.body;
     }
 
     /**
@@ -152,6 +171,7 @@ window.__ModuleLoader__.load({
      * 总高度只要变了就整批撤回——宁可少省一点，也绝不把滚动位置顶来顶去。
      */
     function runCollapse() {
+      diag.runCalls++;
       if (!isOn()) return;
       const ob = ioFar;
       if (!ob) return;
@@ -178,6 +198,7 @@ window.__ModuleLoader__.load({
         hs.push(contentHeight(row));
       }
       if (keep.length === 0) return;
+      diag.kept += keep.length;
 
       // 写阶段。
       for (let i = 0; i < keep.length; i++) {
@@ -190,9 +211,12 @@ window.__ModuleLoader__.load({
       if (box) {
         const after = box.scrollHeight;
         if (Math.abs(after - before) > 1) {
+          diag.reverted++;
           for (const row of keep) {
             releaseNow(row);
-            failed.set(row, (failed.get(row) || 0) + 1);
+            const n = (failed.get(row) || 0) + 1;
+            failed.set(row, n);
+            if (n >= 2) diag.failedRows++;
           }
         }
       }
@@ -210,6 +234,7 @@ window.__ModuleLoader__.load({
 
     /** 一屏内：立即放行。放行是无损的（占位本来就等于真实高度），不怕在滚动中做。 */
     function onNear(entries) {
+      diag.nearCb += entries.length;
       const on = isOn();
       for (const entry of entries) {
         const row = entry.target;
@@ -223,18 +248,22 @@ window.__ModuleLoader__.load({
 
     /** 两屏外：只是候选，真正折叠要等滚动停下来。 */
     function onFar(entries) {
+      diag.farCb += entries.length;
       if (!isOn()) return;
       let queued = false;
       for (const entry of entries) {
         const row = entry.target;
         if (!(row instanceof HTMLElement)) continue;
         if (entry.isIntersecting) {
+          diag.farIn++;
           pendingCollapse.delete(row);
           continue;
         }
+        diag.farOut++;
         if (row.hasAttribute('hidden') || row.classList.contains(FAR)) continue;
         if ((failed.get(row) || 0) >= 2) continue;
         pendingCollapse.add(row);
+        diag.queued++;
         queued = true;
       }
       if (queued) scheduleCollapse();
@@ -262,12 +291,14 @@ window.__ModuleLoader__.load({
 
     function observe(row) {
       if (!(row instanceof HTMLElement)) return;
+      observed.add(row);
       if (ioNear) ioNear.observe(row);
       if (ioFar) ioFar.observe(row);
     }
 
     function unobserve(row) {
       if (!(row instanceof HTMLElement)) return;
+      observed.delete(row);
       if (ioNear) ioNear.unobserve(row);
       if (ioFar) ioFar.unobserve(row);
       pendingCollapse.delete(row);
@@ -278,6 +309,22 @@ window.__ModuleLoader__.load({
       const f = flow();
       if (!f) return;
       for (const row of f.children) observe(row);
+    }
+
+    /**
+     * 0.1.2 的观察器只在「流元素换了」时重建。切换会话时宿主常常复用同一个
+     * 消息流节点、只换里面的行 —— 观察器就再也不回调了（实测 near/far 计数冻结，
+     * 换会话后一行都不折）。这里在子节点增删后合批重挂一次，保证观察面跟着走。
+     */
+    let syncQueued = false;
+    function scheduleSync() {
+      if (syncQueued) return;
+      syncQueued = true;
+      requestAnimationFrame(function () {
+        syncQueued = false;
+        syncObserved();
+        scheduleCollapse();
+      });
     }
 
     /** 文档级观察者：补样式、等消息流出现、流被整体换掉时重挂。合批到下一帧。 */
@@ -293,6 +340,10 @@ window.__ModuleLoader__.load({
           const f = flow();
           if (!f) return;
           if (f !== watchedFlow) { watchedFlow = f; watchFlow(); syncObserved(); }
+          // 0.1.2 只在「消息流换了」时补观察器：首屏若是先渲染壳、后挂流，
+          // 观察器就永远建不起来（实测 ioFar 一直为 null）。这里补一条兜底。
+          else if (!ioFar) syncObserved();
+          else ensureIos();
         });
       });
       docObserver.observe(document.documentElement, { childList: true, subtree: true });
@@ -308,6 +359,7 @@ window.__ModuleLoader__.load({
           if (rec.type === 'childList') {
             for (const node of rec.addedNodes) observe(node);
             for (const node of rec.removedNodes) unobserve(node);
+            scheduleSync();
           } else if (rec.type === 'attributes' && rec.attributeName === 'hidden') {
             const row = rec.target;
             if (row instanceof HTMLElement) {
@@ -345,7 +397,9 @@ window.__ModuleLoader__.load({
         ioRoot = null;
         releaseAll();
       } else {
-        syncObserved();
+        // 0.1.3：关掉会把观察器整个拆掉（ioNear/ioFar=null）。只 syncObserved 不够，
+        // 走完整 resync（清候选 + 重建观察器 + 重挂行 + 排一次折叠）。
+        resync();
       }
       return on ? 'on' : 'off';
     }
@@ -357,10 +411,28 @@ window.__ModuleLoader__.load({
       return v;
     }
 
+    /**
+     * 0.1.3：按几何直接补一次「两屏外」候选，不依赖 IntersectionObserver 的首轮回调。
+     * 关掉再打开（off→on）时观察器是新建的，首轮通知未必会来；只靠 onFar 填候选，
+     * 折叠就再也起不来（实测 off→on 后 skipped 一直为 0）。这里按 stillFar 兜底。
+     */
+    function queueFarByGeometry() {
+      if (!isOn()) return;
+      const box = scroller();
+      if (!box) return;
+      for (const row of rows()) {
+        if (!(row instanceof HTMLElement)) continue;
+        if (row.hasAttribute('hidden') || row.classList.contains(FAR)) continue;
+        if ((failed.get(row) || 0) >= 2) continue;
+        if (stillFar(row, box)) pendingCollapse.add(row);
+      }
+    }
+
     /** 全量对账：窗口尺寸变了、滚动尺度变了。 */
     function resync() {
       pendingCollapse.clear();
       syncObserved();
+      queueFarByGeometry();
       scheduleCollapse();
       return rows().length;
     }
@@ -400,6 +472,13 @@ window.__ModuleLoader__.load({
           folded: list.filter((r) => r.hasAttribute('hidden')).length,
           pending: pendingCollapse.size,
           style: !!document.getElementById(STYLE_ID),
+          diag: {
+            observed: observed.size,
+            ioNear: !!ioNear,
+            ioFar: !!ioFar,
+            root: ioRoot ? (ioRoot.tagName + '.' + String(ioRoot.className || '').split(' ')[0]).slice(0, 28) : 'null',
+            ...diag,
+          },
         };
       },
       fps: measureFps,
