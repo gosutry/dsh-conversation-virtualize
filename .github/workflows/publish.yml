@@ -7,9 +7,6 @@ on:
         description: "Only pack, do not publish"
         type: boolean
         default: false
-  push:
-    tags:
-      - "v*"
 
 permissions:
   contents: read
